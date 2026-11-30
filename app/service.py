@@ -277,44 +277,10 @@ class ArchiveService:
         if not selections:
             raise ValidationError("a programme needs at least one selection")
         programme_id = uuid.uuid4().hex
-        created_at = utcnow()
         with self.db.transaction() as conn:
-            prepared = self._prepare_selections(conn, selections)
-            conn.execute(
-                """
-                INSERT INTO programmes (
-                    id, title, status, created_at, current_version,
-                    total_frames, pcm_bytes, byte_size
-                ) VALUES (?, ?, 'draft', ?, 0, ?, ?, ?)
-                """,
-                (
-                    programme_id,
-                    title,
-                    created_at,
-                    sum(s["frames"] for s in prepared),
-                    sum(s["byte_length"] for s in prepared),
-                    PROGRAMME_HEADER_SIZE
-                    + sum(s["byte_length"] for s in prepared),
-                ),
+            programme_id = self.insert_draft_programme(
+                conn, title, selections, programme_id=programme_id
             )
-            for position, selection in enumerate(prepared):
-                conn.execute(
-                    """
-                    INSERT INTO selections (
-                        programme_id, position, recording_id,
-                        start_sample, end_sample, byte_offset, byte_length
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        programme_id,
-                        position,
-                        selection["recording_id"],
-                        selection["start_sample"],
-                        selection["end_sample"],
-                        selection["byte_offset"],
-                        selection["byte_length"],
-                    ),
-                )
         return self.get_programme(programme_id)
 
     def replace_selections(
@@ -369,6 +335,64 @@ class ArchiveService:
                 ),
             )
         return self.get_programme(programme_id)
+
+    def insert_draft_programme(
+        self,
+        conn,
+        title: str,
+        selections: Sequence[SelectionInput],
+        programme_id: str | None = None,
+    ) -> str:
+        """Insert a draft programme inside an existing transaction.
+
+        Shared by the public ``create_programme`` flow and by trailer-order
+        confirmation, which must create the draft and flip the order's
+        status atomically.
+        """
+
+        if not title or not title.strip():
+            raise ValidationError("title must be a non-empty string")
+        if not selections:
+            raise ValidationError("a programme needs at least one selection")
+        programme_id = programme_id or uuid.uuid4().hex
+        created_at = utcnow()
+        prepared = self._prepare_selections(conn, selections)
+        conn.execute(
+            """
+            INSERT INTO programmes (
+                id, title, status, created_at, current_version,
+                total_frames, pcm_bytes, byte_size
+            ) VALUES (?, ?, 'draft', ?, 0, ?, ?, ?)
+            """,
+            (
+                programme_id,
+                title.strip(),
+                created_at,
+                sum(s["frames"] for s in prepared),
+                sum(s["byte_length"] for s in prepared),
+                PROGRAMME_HEADER_SIZE
+                + sum(s["byte_length"] for s in prepared),
+            ),
+        )
+        for position, selection in enumerate(prepared):
+            conn.execute(
+                """
+                INSERT INTO selections (
+                    programme_id, position, recording_id,
+                    start_sample, end_sample, byte_offset, byte_length
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    programme_id,
+                    position,
+                    selection["recording_id"],
+                    selection["start_sample"],
+                    selection["end_sample"],
+                    selection["byte_offset"],
+                    selection["byte_length"],
+                ),
+            )
+        return programme_id
 
     def _prepare_selections(self, conn, selections: Sequence[SelectionInput]):
         prepared = []

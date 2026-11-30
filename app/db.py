@@ -76,6 +76,50 @@ CREATE TABLE IF NOT EXISTS revocations (
     recording_id TEXT NOT NULL UNIQUE REFERENCES recordings(id),
     created_at   TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS trailer_orders (
+    id               TEXT PRIMARY KEY,
+    original_filename TEXT NOT NULL,
+    relative_path    TEXT NOT NULL,
+    sha256           TEXT NOT NULL,
+    frame_count      INTEGER NOT NULL,
+    file_size        INTEGER NOT NULL,
+    cuts             TEXT NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN ('resolved', 'unresolved', 'confirmed')),
+    resolution       TEXT NOT NULL,
+    programme_id     TEXT REFERENCES programmes(id),
+    programme_title  TEXT,
+    confirmed_at     TEXT,
+    created_at       TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_trailer_orders_status
+    ON trailer_orders(status);
+
+CREATE TABLE IF NOT EXISTS trailer_order_candidates (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id     TEXT NOT NULL REFERENCES trailer_orders(id) ON DELETE CASCADE,
+    position     INTEGER NOT NULL,
+    recording_id TEXT NOT NULL REFERENCES recordings(id),
+    start_sample INTEGER NOT NULL,
+    end_sample   INTEGER NOT NULL,
+    UNIQUE (order_id, position)
+);
+
+CREATE INDEX IF NOT EXISTS ix_trailer_candidates_order
+    ON trailer_order_candidates(order_id, position);
+
+CREATE TABLE IF NOT EXISTS trailer_slices (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id     TEXT NOT NULL REFERENCES trailer_orders(id) ON DELETE CASCADE,
+    position     INTEGER NOT NULL,
+    start_sample INTEGER NOT NULL,
+    end_sample   INTEGER NOT NULL,
+    UNIQUE (order_id, position)
+);
+
+CREATE INDEX IF NOT EXISTS ix_trailer_slices_order
+    ON trailer_slices(order_id, position);
 """
 
 

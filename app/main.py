@@ -4,8 +4,17 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import json
 
-from fastapi import Depends, FastAPI, File, Query, Request, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Query,
+    Request,
+    UploadFile,
+)
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -23,9 +32,13 @@ from .schemas import (
     ResumeResponse,
     RevokeOut,
     SelectionReplace,
+    TrailerConfirmOut,
+    TrailerConfirmRequest,
+    TrailerOrderOut,
 )
 from .service import ArchiveService, SelectionInput
-from .storage import RecordingStorage
+from .storage import RecordingStorage, TrailerStorage
+from .trailer import CandidateInput, TrailerService
 
 API_TITLE = "Community Radio Programme Archive"
 API_DESCRIPTION = """
@@ -46,15 +59,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     database = Database(settings.database_path)
     storage = RecordingStorage(settings.media_root, settings.max_upload_bytes)
+    trailer_storage = TrailerStorage(
+        settings.media_root, settings.max_upload_bytes
+    )
     database.initialize()
     storage.initialize()
+    trailer_storage.initialize()
     service = ArchiveService(database, storage, settings.media_root)
+    trailer_service = TrailerService(
+        database, trailer_storage, service, settings.media_root
+    )
     reader = ProgrammeReader(database, settings.media_root)
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
         database.initialize()
         storage.initialize()
+        trailer_storage.initialize()
         yield
 
     app = FastAPI(
@@ -66,11 +87,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.db = database
     app.state.storage = storage
+    app.state.trailer_storage = trailer_storage
     app.state.service = service
+    app.state.trailer_service = trailer_service
     app.state.reader = reader
 
     def get_service(request: Request) -> ArchiveService:
         return request.app.state.service
+
+    def get_trailer_service(request: Request) -> TrailerService:
+        return request.app.state.trailer_service
 
     def get_reader(request: Request) -> ProgrammeReader:
         return request.app.state.reader
@@ -383,11 +409,130 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
         }
 
+    # ------------------------------------------------------------------
+    # Trailer reconstruction orders
+    # ------------------------------------------------------------------
+    @app.post(
+        "/trailer-orders",
+        status_code=201,
+        tags=["trailer reconstruction"],
+        summary="Upload a trailer and build its reconstruction order",
+        description=(
+            "The trailer is a 48 kHz / 16-bit / mono PCM WAV of at most 30 "
+            "seconds and is stored separately from the recording library. "
+            "`cuts` are internal sample numbers that split it into at most "
+            "12 slices; `candidates` are one window per source recording "
+            "(at most six, totalling at most 60 s). Only licensed frames "
+            "inside those windows are read. Each slice is matched by exact "
+            "sample equality and adjacent slices from the same recording "
+            "with touching ranges merge. An edit sheet is returned only "
+            "when the minimum segment count has a unique provenance; "
+            "otherwise the unmatched slice or one provenance disagreement "
+            "is reported."
+        ),
+        response_model=TrailerOrderOut,
+    )
+    def create_trailer_order(
+        request: Request,
+        file: UploadFile = File(
+            ...,
+            description="Trailer WAV: 48 kHz, 16-bit, mono, <= 30 seconds",
+        ),
+        payload: str = Form(
+            ...,
+            description=(
+                "JSON object: {\"cuts\": [sample, ...], "
+                "\"candidates\": [{recording_id, start_sample, end_sample}]}"
+            ),
+        ),
+        trailers: TrailerService = Depends(get_trailer_service),
+    ):
+        body = _parse_trailer_payload(payload)
+        candidates = [
+            CandidateInput(
+                recording_id=item.recording_id,
+                start_sample=item.start_sample,
+                end_sample=item.end_sample,
+            )
+            for item in body.candidates
+        ]
+        return trailers.create_order(
+            file.file,
+            file.filename or "",
+            body.cuts,
+            candidates,
+        )
+
+    @app.get(
+        "/trailer-orders",
+        tags=["trailer reconstruction"],
+        summary="List trailer reconstruction orders",
+        response_model=list[TrailerOrderOut],
+    )
+    def list_trailer_orders(
+        trailers: TrailerService = Depends(get_trailer_service),
+    ):
+        return trailers.list_orders()
+
+    @app.get(
+        "/trailer-orders/{order_id}",
+        tags=["trailer reconstruction"],
+        summary="Inspect one trailer order and its resolution",
+        response_model=TrailerOrderOut,
+    )
+    def get_trailer_order(
+        order_id: str,
+        trailers: TrailerService = Depends(get_trailer_service),
+    ):
+        return trailers.get_order(order_id)
+
+    @app.post(
+        "/trailer-orders/{order_id}/confirm",
+        tags=["trailer reconstruction"],
+        summary="Confirm a resolved order and create a draft programme",
+        description=(
+            "Requires the order id and the programme name. If any recording "
+            "on the edit sheet was withdrawn before confirmation the request "
+            "is refused. Repeating a confirmation returns the original draft "
+            "programme id, even if a recording is revoked afterwards. The "
+            "created programme is an ordinary draft."
+        ),
+        response_model=TrailerConfirmOut,
+    )
+    def confirm_trailer_order(
+        order_id: str,
+        body: TrailerConfirmRequest,
+        trailers: TrailerService = Depends(get_trailer_service),
+    ):
+        return trailers.confirm_order(order_id, body.programme_name)
+
     @app.get("/healthz", tags=["ops"], summary="Health check")
     def healthz():
         return {"status": "ok"}
 
     return app
+
+
+def _parse_trailer_payload(raw: str):
+    from pydantic import ValidationError as PydanticValidationError
+
+    from .schemas import TrailerOrderCreate
+
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ValidationError(
+            "the 'payload' form field must be a JSON object"
+        ) from exc
+    if not isinstance(data, dict):
+        raise ValidationError("the 'payload' form field must be a JSON object")
+    try:
+        return TrailerOrderCreate.model_validate(data)
+    except PydanticValidationError as exc:
+        raise ValidationError(
+            "the trailer order payload is invalid",
+            details={"errors": jsonable_encoder(exc.errors())},
+        ) from exc
 
 
 def _recording_dict(record) -> dict:

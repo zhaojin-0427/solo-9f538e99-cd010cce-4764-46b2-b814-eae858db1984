@@ -263,3 +263,186 @@ class ErrorDetail(BaseModel):
 
 class ErrorOut(BaseModel):
     error: ErrorDetail
+
+
+# ---------------------------------------------------------------------------
+# Trailer reconstruction
+# ---------------------------------------------------------------------------
+
+
+class CandidateWindowIn(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "recording_id": "9f2c...",
+                "start_sample": 1000,
+                "end_sample": 2000,
+            }
+        }
+    )
+
+    recording_id: Annotated[
+        str, Field(description="Identifier of a library recording")
+    ]
+    start_sample: Annotated[
+        int, Field(ge=0, description="First sample of the window (inclusive)")
+    ]
+    end_sample: Annotated[
+        int,
+        Field(
+            gt=0,
+            description="First sample excluded; must be > start_sample",
+        ),
+    ]
+
+
+class TrailerOrderCreate(BaseModel):
+    """JSON part of the multipart trailer-order upload."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "cuts": [48000, 96000],
+                "candidates": [
+                    {
+                        "recording_id": "9f2c...",
+                        "start_sample": 0,
+                        "end_sample": 144000,
+                    }
+                ],
+            }
+        }
+    )
+
+    cuts: Annotated[
+        list[int],
+        Field(
+            max_length=11,
+            description=(
+                "Internal cut sample numbers, strictly increasing and "
+                "strictly inside the trailer. 0 and the trailer length are "
+                "implicit boundaries, so k cuts produce k+1 slices "
+                "(at most 12)."
+            ),
+        ),
+    ] = []
+    candidates: Annotated[
+        list[CandidateWindowIn],
+        Field(
+            min_length=1,
+            max_length=6,
+            description=(
+                "One candidate sample window per source recording (at most "
+                "six recordings); the windows together span at most 60 s."
+            ),
+        ),
+    ]
+
+
+class TrailerConfirmRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"programme_name": "Morning show rebuild"}}
+    )
+
+    programme_name: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=500,
+            description="Title for the ordinary draft programme to create",
+        ),
+    ]
+
+
+class ProvenanceOut(BaseModel):
+    recording_id: str
+    start_sample: int
+    end_sample: int
+
+
+class TrailerSliceOut(BaseModel):
+    position: int
+    start_sample: int
+    end_sample: int
+
+
+class TrailerSliceResolutionOut(BaseModel):
+    position: int
+    trailer_start_sample: int
+    trailer_end_sample: int
+    options: list[ProvenanceOut]
+
+
+class TrailerCandidateOut(BaseModel):
+    position: int
+    recording_id: str
+    original_filename: str
+    start_sample: int
+    end_sample: int
+    revoked: bool
+
+
+class EditSegmentOut(BaseModel):
+    recording_id: str
+    start_sample: int
+    end_sample: int
+    slice_positions: list[int]
+
+
+class DisagreementOut(BaseModel):
+    slice_position: int
+    option_a: ProvenanceOut
+    option_b: ProvenanceOut
+
+
+class TrailerResolutionOut(BaseModel):
+    reason: str | None = None
+    unmatched_slice_positions: list[int] = []
+    ambiguous_slice_positions: Annotated[
+        list[int],
+        Field(
+            description=(
+                "Slices that had more than one raw exact match. They are "
+                "only blocking when the minimum-segment assignment is not "
+                "unique; see disagreement for the concrete conflict."
+            ),
+        ),
+    ] = []
+    disagreement: DisagreementOut | None = None
+    segment_count: int = 0
+    edit_sheet: list[EditSegmentOut] = []
+    slices: list[TrailerSliceResolutionOut] = []
+
+
+class TrailerOrderOut(BaseModel):
+    id: str
+    original_filename: str
+    sha256: str
+    frame_count: int
+    duration_seconds: float
+    file_size: int
+    cuts: list[int]
+    status: Annotated[
+        str,
+        Field(
+            description=(
+                "resolved = unique minimum-segment edit sheet available; "
+                "unresolved = a slice is missing/ambiguous; confirmed = a "
+                "draft programme has been created"
+            )
+        ),
+    ]
+    created_at: str
+    confirmed_at: str | None
+    programme_id: str | None
+    programme_title: str | None
+    slices: list[TrailerSliceOut]
+    candidates: list[TrailerCandidateOut]
+    resolution: TrailerResolutionOut
+
+
+class TrailerConfirmOut(BaseModel):
+    order_id: str
+    status: str
+    programme_id: str
+    idempotent_retry: bool

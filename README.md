@@ -57,9 +57,16 @@ SQLite tables (`app/db.py`):
   `silenced_ranges` (absolute byte ranges of the virtual programme file that
   are zero-filled in that version) and `revoked_recording_ids`.
 * `revocations` — audit trail of licence withdrawals.
+* `trailer_orders` — an externally produced trailer (stored under
+  `media/trailers`, never in `recordings`), its cut samples, the resolution
+  status (`unresolved`/`resolved`/`confirmed`) and the draft programme
+  created on confirmation.
+* `trailer_slices` / `trailer_order_candidates` — the trailer's slices and
+  the per-recording candidate sample windows supplied with each order.
 
 Because all of this is on disk, a listener can resume with an old version
-number after a process or container restart.
+number after a process or container restart, and a trailer order can be
+confirmed after a restart.
 
 ## The virtual programme file
 
@@ -83,6 +90,66 @@ Consequences:
   touching any recording file.
 
 ## Endpoints
+
+### Trailer reconstruction
+
+A station receives an externally produced trailer and must recover the
+original source segments to re-cut it in-house.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/trailer-orders` | Upload a trailer WAV with cut samples and candidate windows |
+| `GET` | `/trailer-orders` | List reconstruction orders |
+| `GET` | `/trailer-orders/{id}` | Inspect one order and its resolution |
+| `POST` | `/trailer-orders/{id}/confirm` | Confirm the sheet and create a draft programme |
+
+`POST /trailer-orders` is `multipart/form-data` with a `file` field (the
+trailer) and a `payload` JSON field:
+
+```json
+{
+  "cuts": [48000, 96000],
+  "candidates": [
+    {"recording_id": "…", "start_sample": 0, "end_sample": 144000}
+  ]
+}
+```
+
+Rules enforced by the service:
+
+* The trailer is a 48 kHz / 16-bit / mono PCM WAV of at most 30 seconds.
+  It is stored under `media/trailers`, never in the recording library, and
+  can never be referenced by a programme selection.
+* `cuts` are internal, strictly increasing sample numbers. With the implicit
+  `0` and trailer-length boundaries, `k` cuts make `k+1` slices; at most
+  eleven cuts (twelve slices) are allowed.
+* At most six candidate windows, one per source recording, whose combined
+  length is at most 60 seconds. A window on an already revoked recording is
+  rejected.
+* Matching is exact sample (byte) equality. Only the frames inside the
+  filled windows of recordings that are still licensed are read from disk.
+* Adjacent slices from the same recording whose source sample ranges touch
+  merge into one edit-sheet segment.
+* An edit sheet is produced only when every slice is found and the
+  minimum-segment assignment is unique. Otherwise the order is
+  `unresolved` and the response names either the slice with no match or one
+  concrete provenance disagreement (two equally optimal sources for a
+  slice).
+
+A `resolved` order is confirmed with its id and a programme name:
+
+```
+POST /trailer-orders/{id}/confirm
+{"programme_name": "Morning show rebuild"}
+```
+
+Confirmation creates an ordinary **draft** programme from the edit sheet.
+If any recording on the sheet was withdrawn between resolution and
+confirmation, the request is rejected (`409`) and no draft is created. The
+call is idempotent: repeating a confirmation returns the original draft id,
+even if a recording is revoked afterwards. Orders, resolutions and drafts
+all live in the on-disk database and media volume, so confirmation works
+across restarts.
 
 ### Recordings
 
@@ -193,12 +260,15 @@ app/
   errors.py     domain errors → HTTP status codes
   intervals.py  half-open interval algebra
   main.py       FastAPI app, routes, error handlers
+  matching.py   exact sample matching, minimum-segment DP and uniqueness
   reader.py     virtual file layout, byte ranges, resume snapshot
   schemas.py    Pydantic models (drive /docs)
   service.py    uploads, programmes, publishing, revocation
-  storage.py    original upload storage
+  storage.py    original upload and trailer storage
+  trailer.py    trailer reconstruction orders and confirmation
   wav.py        WAV parsing and canonical header
-tests/          pytest suite (upload, programmes, resume, persistence, reads)
+tests/          pytest suite (upload, programmes, resume, persistence,
+                reads, trailer reconstruction)
 Dockerfile
 docker-compose.yml
 ```

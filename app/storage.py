@@ -81,3 +81,76 @@ class RecordingStorage:
             self.resolve(relative_path).unlink()
         except FileNotFoundError:
             pass
+
+
+class TrailerStorage:
+    """Storage for externally produced trailer uploads.
+
+    Trailers live under ``media/trailers`` and are never moved into
+    ``media/recordings``, so a trailer can never appear in the recording
+    library or be referenced by a programme selection.
+    """
+
+    def __init__(self, media_root: Path, max_upload_bytes: int):
+        self.media_root = Path(media_root)
+        self.trailers_dir = self.media_root / "trailers"
+        self.incoming_dir = self.media_root / "incoming"
+        self.max_upload_bytes = max_upload_bytes
+
+    def initialize(self) -> None:
+        self.trailers_dir.mkdir(parents=True, exist_ok=True)
+        self.incoming_dir.mkdir(parents=True, exist_ok=True)
+
+    def resolve(self, relative_path: str) -> Path:
+        candidate = (self.media_root / relative_path).resolve()
+        root = self.media_root.resolve()
+        if candidate != root and root not in candidate.parents:
+            raise StorageError("trailer path escapes the media root")
+        return candidate
+
+    def store_upload(self, upload: BinaryIO) -> tuple[str, str, int, WavInfo]:
+        """Persist a trailer upload and return (path, sha256, size, info)."""
+
+        self.initialize()
+        temp_path = self.incoming_dir / f"{uuid.uuid4().hex}.part"
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with open(temp_path, "wb") as out:
+                while True:
+                    chunk = upload.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > self.max_upload_bytes:
+                        raise PayloadTooLargeError(
+                            "upload exceeds the configured maximum size",
+                            details={"max_upload_bytes": self.max_upload_bytes},
+                        )
+                    digest.update(chunk)
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+
+            if size == 0:
+                from .errors import MediaFormatError
+
+                raise MediaFormatError("uploaded file is empty")
+
+            info = parse_wav_path(temp_path)
+            relative = f"trailers/{uuid.uuid4().hex}.wav"
+            destination = self.trailers_dir / Path(relative).name
+            os.replace(temp_path, destination)
+            return relative, digest.hexdigest(), size, info
+        except BaseException:
+            try:
+                temp_path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+
+    def delete(self, relative_path: str) -> None:
+        try:
+            self.resolve(relative_path).unlink()
+        except FileNotFoundError:
+            pass
